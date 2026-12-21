@@ -290,6 +290,28 @@ static pid_t auditd_pid_vnr(void)
 }
 
 /**
+ * auditd_pid_nr - Return the auditd PID in the initial PID namespace
+ *
+ * Description:
+ * Returns the PID in the initial PID namespace, 0 on failure.
+ */
+static pid_t auditd_pid_nr(void)
+{
+	pid_t pid;
+	const struct auditd_connection *ac;
+
+	rcu_read_lock();
+	ac = rcu_dereference(auditd_conn);
+	if (!ac || !ac->pid)
+		pid = 0;
+	else
+		pid = pid_nr(ac->pid);
+	rcu_read_unlock();
+
+	return pid;
+}
+
+/**
  * audit_cfg_lsm - Identify a security module as providing a secctx.
  * @lsmid: LSM identity
  * @flags: which contexts are provided
@@ -1100,11 +1122,11 @@ static int audit_netlink_ok(struct sk_buff *skb, u16 msg_type)
 	case AUDIT_TTY_SET:
 	case AUDIT_TRIM:
 	case AUDIT_MAKE_EQUIV:
-		/* Only support auditd and auditctl in initial pid namespace
-		 * for now. */
-		if (task_active_pid_ns(current) != &init_pid_ns)
-			return -EPERM;
-
+		/*
+		 * Allow auditd and auditctl in non-initial PID namespaces
+		 * (e.g., WSL2 distros) when the caller is in the initial
+		 * user namespace and has CAP_AUDIT_CONTROL.
+		 */
 		if (!netlink_capable(skb, CAP_AUDIT_CONTROL))
 			err = -EPERM;
 		break;
@@ -1238,11 +1260,20 @@ static int audit_set_feature(struct audit_features *uaf)
 
 static int audit_replace(struct pid *pid)
 {
-	pid_t pvnr;
+	pid_t pnr;
 	struct sk_buff *skb;
+	const struct auditd_connection *ac;
 
-	pvnr = pid_vnr(pid);
-	skb = audit_make_reply(0, AUDIT_REPLACE, 0, 0, &pvnr, sizeof(pvnr));
+	rcu_read_lock();
+	ac = rcu_dereference(auditd_conn);
+	if (!ac || !ac->pid) {
+		rcu_read_unlock();
+		return -ECONNREFUSED;
+	}
+	pnr = pid_nr_ns(pid, ns_of_pid(ac->pid));
+	rcu_read_unlock();
+
+	skb = audit_make_reply(0, AUDIT_REPLACE, 0, 0, &pnr, sizeof(pnr));
 	if (!skb)
 		return -ENOMEM;
 	return auditd_send_unicast_skb(skb);
@@ -1303,36 +1334,44 @@ static int audit_receive_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
 				return err;
 		}
 		if (s.mask & AUDIT_STATUS_PID) {
-			/* NOTE: we are using the vnr PID functions below
-			 *       because the s.pid value is relative to the
-			 *       namespace of the caller; at present this
-			 *       doesn't matter much since you can really only
-			 *       run auditd from the initial pid namespace, but
-			 *       something to keep in mind if this changes */
+			/*
+			 * s.pid is relative to the caller's PID namespace, so
+			 * validate it against pid_vnr(req_pid).  Use init PID
+			 * namespace values for presence checks and audit
+			 * logging, and struct pid identity when unregistering,
+			 * so auditd works safely across PID namespaces.
+			 */
 			pid_t new_pid = s.pid;
+			pid_t new_pid_nr;
 			pid_t auditd_pid;
 			struct pid *req_pid = task_tgid(current);
 
-			/* Sanity check - PID values must match. Setting
-			 * pid to 0 is how auditd ends auditing. */
+			/*
+			 * Sanity check - PID values must match. Setting
+			 * pid to 0 is how auditd ends auditing.
+			 */
 			if (new_pid && (new_pid != pid_vnr(req_pid)))
 				return -EINVAL;
+
+			new_pid_nr = new_pid ? pid_nr(req_pid) : 0;
 
 			/* test the auditd connection */
 			audit_replace(req_pid);
 
-			auditd_pid = auditd_pid_vnr();
+			auditd_pid = auditd_pid_nr();
 			if (auditd_pid) {
 				/* replacing a healthy auditd is not allowed */
 				if (new_pid) {
 					audit_log_config_change("audit_pid",
-							new_pid, auditd_pid, 0);
+								new_pid_nr,
+								auditd_pid, 0);
 					return -EEXIST;
 				}
 				/* only current auditd can unregister itself */
-				if (pid_vnr(req_pid) != auditd_pid) {
+				if (!auditd_test_task(current)) {
 					audit_log_config_change("audit_pid",
-							new_pid, auditd_pid, 0);
+								new_pid_nr,
+								auditd_pid, 0);
 					return -EACCES;
 				}
 			}
@@ -1345,7 +1384,7 @@ static int audit_receive_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
 						 skb, ack);
 				if (audit_enabled != AUDIT_OFF)
 					audit_log_config_change("audit_pid",
-								new_pid,
+								new_pid_nr,
 								auditd_pid,
 								err ? 0 : 1);
 				if (err)
@@ -1356,7 +1395,7 @@ static int audit_receive_msg(struct sk_buff *skb, struct nlmsghdr *nlh,
 			} else {
 				if (audit_enabled != AUDIT_OFF)
 					audit_log_config_change("audit_pid",
-								new_pid,
+								new_pid_nr,
 								auditd_pid, 1);
 
 				/* unregister the auditd connection */
