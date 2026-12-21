@@ -1,0 +1,26 @@
+name: Build WSL2 Linux Kernel
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison dwarves libssl-dev libelf-dev bc cpio
+      - name: Build kernel
+        run: |
+          make KCONFIG_CONFIG=Microsoft/config-wsl olddefconfig
+          make KCONFIG_CONFIG=Microsoft/config-wsl -j"$(nproc)" bzImage
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bzImage
+          path: arch/x86/boot/bzImage
+          if-no-files-found: error
