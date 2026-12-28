@@ -14,13 +14,22 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential flex bison dwarves libssl-dev libelf-dev bc cpio
-      - name: Build kernel
+          sudo apt-get install -y build-essential flex bison dwarves libssl-dev libelf-dev bc cpio qemu-utils rsync
+      - name: Build kernel and modules
         run: |
           make KCONFIG_CONFIG=Microsoft/config-wsl olddefconfig
-          make KCONFIG_CONFIG=Microsoft/config-wsl -j"$(nproc)" bzImage
+          make KCONFIG_CONFIG=Microsoft/config-wsl -j"$(nproc)"
+          make KCONFIG_CONFIG=Microsoft/config-wsl INSTALL_MOD_PATH="$PWD/modules" INSTALL_MOD_STRIP=1 modules_install
+          make KCONFIG_CONFIG=Microsoft/config-wsl INSTALL_HDR_PATH="$PWD/headers" headers_install
+          make -C tools/perf NO_JEVENTS=1 NO_JVMTI=1 NO_LIBTRACEEVENT=1 -j"$(nproc)" install DESTDIR="$PWD/perf" prefix=/
+          ./Microsoft/scripts/gen_artifacts_vhdx.sh "$PWD/modules" "$PWD/headers" "$PWD/perf" "$(make -s KCONFIG_CONFIG=Microsoft/config-wsl kernelrelease)" modules.vhdx
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: bzImage
           path: arch/x86/boot/bzImage
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: modules.vhdx
+          path: modules.vhdx
           if-no-files-found: error
